@@ -1,5 +1,5 @@
 use super::friction::{AxisFriction, FrictionIntent, FrictionOptions, HandGuidingSource};
-use super::{ArmBus, MAX_SHARED_AXES, MeowMotorLogic, node_error};
+use super::{ArmBus, BusConfig, MAX_SHARED_AXES, MeowMotorLogic, node_error};
 use crate::{
     ArmModel, AxisLimits, CartesianTarget, Error, IkOptions, Isometry3, JointSpec, JointState,
     JointTrajectory, LinearOptions, Result, ToolModel, invalid,
@@ -39,8 +39,64 @@ pub struct AxisControl {
 }
 
 impl AxisControl {
+    /// Check whether both joint-side gains can be sent with this calibration and bus configuration.
+    pub fn validate_gains(&self, config: &BusConfig) -> Result<()> {
+        self.encoded_gains(config).map(drop)
+    }
+
+    fn encoded_gains(&self, config: &BusConfig) -> Result<(f32, f32)> {
+        let factor = self.raw_nm_per_nm;
+        if !factor.is_finite() || factor <= 0. {
+            return Err(node_error(self.node_id, "invalid raw torque factor"));
+        }
+        let map = &config.mapping;
+        let encode = |gain: f64, min: f32, max: f32, name: &str| {
+            let wire = (gain * factor * TAU) as f32;
+            if gain >= 0. && wire.is_finite() && (min..=max).contains(&wire) {
+                Ok(wire)
+            } else {
+                Err(node_error(
+                    self.node_id,
+                    format!(
+                        "{name} gain {gain} encodes to {wire}, outside MIT range [{min},{max}]"
+                    ),
+                ))
+            }
+        };
+        Ok((
+            encode(self.kp_nm_per_rad, map.kp_min, map.kp_max, "Kp")?,
+            encode(self.kd_nm_s_per_rad, map.kd_min, map.kd_max, "Kd")?,
+        ))
+    }
+
     pub fn joint_position(&self, rev: f64) -> f64 {
         self.zero_offset_rad + self.direction.sign() * TAU * rev
+    }
+
+    /// Convert output-shaft speed to signed joint radians per second.
+    pub fn joint_velocity(&self, rev_per_s: f64) -> f64 {
+        self.direction.sign() * TAU * rev_per_s
+    }
+}
+
+impl BusConfig {
+    /// Apply the compressed MIT velocity range to a rotary joint's requested planning limits.
+    /// Use the same configuration for offline previews and execution.
+    pub fn axis_limits(&self, requested: AxisLimits) -> Result<AxisLimits> {
+        if !requested.valid() {
+            return Err(invalid(
+                "velocity, acceleration and jerk must be finite and positive",
+            ));
+        }
+        let map = &self.mapping;
+        let wire_speed = TAU * f64::from(map.velocity_max.min(-map.velocity_min));
+        if !map.velocity_min.is_finite() || !map.velocity_max.is_finite() || wire_speed <= 0. {
+            return Err(invalid("MIT velocity range must support both directions"));
+        }
+        Ok(AxisLimits {
+            velocity: requested.velocity.min(wire_speed),
+            ..requested
+        })
     }
 }
 
@@ -121,6 +177,14 @@ struct ArmFeedback {
     oldest_position_at: Instant,
 }
 
+/// Fresh calibrated measurements from the initialized bus, in model joint order.
+#[derive(Debug)]
+pub struct MonitorReport {
+    pub measured_q: Vec<f64>,
+    pub measured_velocity_rad_s: Vec<Option<f64>>,
+    pub gripper: Option<super::MountedGripperState>,
+}
+
 enum Command {
     Hold(JointState),
     HandGuiding(HandGuidingSource),
@@ -165,6 +229,69 @@ pub struct Servo<'a> {
 }
 
 impl ArmBus {
+    /// Read the current PDO samples and update the mounted tool's kinematic position.
+    /// Monitoring requires the commissioned node mapping and encoder offsets. Torque
+    /// calibration, gains and drive mode are irrelevant to these measurements.
+    pub fn monitor(&self, model: &mut ArmModel, axes: &[AxisControl]) -> Result<MonitorReport> {
+        self.check_axis_mapping(model, axes)?;
+        let mut q = Vec::with_capacity(axes.len());
+        let mut velocity = Vec::with_capacity(axes.len());
+        for (i, a) in axes.iter().enumerate() {
+            let state = self.checked_state(i, a.node_id)?;
+            q.push(position(a, &state)?);
+            velocity.push(
+                state
+                    .measurements
+                    .velocity_rev_per_s
+                    .map(|v| a.joint_velocity(v)),
+            );
+        }
+        let tool_drive = self
+            .config
+            .tool
+            .and_then(|node| node.encoder.map(|e| (node.node_id, e)));
+        let gripper = match (model.tool(), tool_drive) {
+            (Some(tool), Some((node, encoder))) if tool.gripper_kind().is_some() => {
+                let reading = self.read_gripper(tool.gripper()?, node, encoder)?;
+                if tool.positions()[0] != reading.model_position {
+                    model
+                        .tool_mut()
+                        .expect("mounted gripper")
+                        .set_positions(&[reading.model_position])?;
+                }
+                Some(reading)
+            }
+            _ => {
+                self.update_tool(model)?;
+                None
+            }
+        };
+        Ok(MonitorReport {
+            measured_q: q,
+            measured_velocity_rad_s: velocity,
+            gripper,
+        })
+    }
+
+    fn check_axis_mapping(&self, model: &ArmModel, axes: &[AxisControl]) -> Result<()> {
+        if !model.rotary() || model.dof() != axes.len() || axes.len() != self.config.arm_nodes.len()
+        {
+            return Err(invalid(
+                "CAN arm requires one calibrated output-shaft rotary drive per model joint",
+            ));
+        }
+        for ((axis, joint), &node) in axes.iter().zip(model.joints()).zip(&self.config.arm_nodes) {
+            if axis.node_id != node || axis.joint != joint.name || !axis.zero_offset_rad.is_finite()
+            {
+                return Err(invalid(format!(
+                    "invalid encoder offset or node mapping for {}",
+                    joint.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Explicitly preloads a pose-matched gravity hold then selects MIT on arm
     /// lanes only. On a partial confirmation error, inspect node_status. Retrying
     /// from a mixture of Disabled and already-MIT nodes refreshes the hold.
@@ -234,27 +361,9 @@ impl ArmBus {
                 "expected a finite nonnegative gravity limit in N·m for each axis",
             ));
         }
-        if !model.rotary() || model.dof() != axes.len() || axes.len() != self.config.arm_nodes.len()
-        {
-            return Err(invalid(
-                "CAN arm requires one calibrated output-shaft rotary drive per model joint",
-            ));
-        }
-        for ((a, j), &node) in axes.iter().zip(model.joints()).zip(&self.config.arm_nodes) {
-            if a.node_id != node
-                || a.joint != j.name
-                || !a.zero_offset_rad.is_finite()
-                || !a.raw_nm_per_nm.is_finite()
-                || a.raw_nm_per_nm <= 0.
-                || ![a.kp_nm_per_rad, a.kd_nm_s_per_rad]
-                    .iter()
-                    .all(|x| x.is_finite() && *x >= 0.)
-            {
-                return Err(invalid(format!(
-                    "invalid calibration, gains or mapping for {}",
-                    j.name
-                )));
-            }
+        self.check_axis_mapping(&model, &axes)?;
+        for a in &axes {
+            a.validate_gains(&self.config)?;
         }
         self.update_tool(&mut model)?;
         let mut q = Vec::with_capacity(axes.len());
@@ -575,7 +684,7 @@ impl Servo<'_> {
             v.push(
                 s.measurements
                     .velocity_rev_per_s
-                    .map(|x| x * TAU * a.direction.sign()),
+                    .map(|v| a.joint_velocity(v)),
             );
         }
         Ok(ArmFeedback {
@@ -612,16 +721,10 @@ impl Servo<'_> {
     }
 
     fn wire_limits(&self, limits: &[AxisLimits]) -> Result<Vec<AxisLimits>> {
-        let map = self.hardware.config.mapping;
-        let wire_speed = TAU * f64::from(map.velocity_max.min(-map.velocity_min));
-        let mut limits = limits.to_vec();
-        for l in &mut limits {
-            if !l.velocity.is_finite() {
-                return Err(invalid("non-finite velocity limit"));
-            }
-            l.velocity = l.velocity.min(wire_speed);
-        }
-        Ok(limits)
+        limits
+            .iter()
+            .map(|&l| self.hardware.config.axis_limits(l))
+            .collect()
     }
 
     /// Replan a joint-space point-to-point move from measured feedback.
@@ -950,6 +1053,7 @@ impl Servo<'_> {
             // supplying gravity while the planned profile decelerates.
             let velocity = (sign * desired.velocity[i] / TAU)
                 .clamp(map.velocity_min.into(), map.velocity_max.into());
+            let (kp, kd) = axis.encoded_gains(&self.hardware.config)?;
             targets[i] = CompressedMitTarget {
                 position: in_range(
                     sign * (desired.position[i] - axis.zero_offset_rad) / TAU,
@@ -958,18 +1062,8 @@ impl Servo<'_> {
                     "position (rev)",
                 )?,
                 velocity: velocity as f32,
-                kp: in_range(
-                    axis.kp_nm_per_rad * factor * TAU,
-                    map.kp_min,
-                    map.kp_max,
-                    "Kp (raw Nm/rev)",
-                )?,
-                kd: in_range(
-                    axis.kd_nm_s_per_rad * factor * TAU,
-                    map.kd_min,
-                    map.kd_max,
-                    "Kd (raw Nm s/rev)",
-                )?,
+                kp,
+                kd,
                 torque: raw as f32,
             };
             applied.push(gravity_raw * sign / factor);

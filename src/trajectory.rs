@@ -9,6 +9,14 @@ pub struct AxisLimits {
     pub jerk: f64,
 }
 
+impl AxisLimits {
+    pub(crate) fn valid(self) -> bool {
+        [self.velocity, self.acceleration, self.jerk]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct JointState {
     pub position: Vec<f64>,
@@ -139,10 +147,7 @@ impl ArmModel {
         let mut upper = Vec::with_capacity(n);
         for (i, (joint, limit)) in self.joints().iter().zip(limits).enumerate() {
             joint.check_position(start.position[i])?;
-            if ![limit.velocity, limit.acceleration, limit.jerk]
-                .iter()
-                .all(|v| v.is_finite() && *v > 0.)
-            {
+            if !limit.valid() {
                 return Err(invalid(format!(
                     "invalid velocity, acceleration or jerk for {}",
                     joint.name

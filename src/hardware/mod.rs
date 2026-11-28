@@ -4,7 +4,10 @@ pub mod firefly_y6_bare;
 mod friction;
 pub use friction::{FrictionOptions, HandGuidingSource};
 mod gripper;
-pub use gripper::{Gr80Limits, Gr80State, Gr80Target, GripperLimits, GripperState, GripperTarget};
+pub use gripper::{
+    Gr80Limits, Gr80State, Gr80Target, GripperLimits, GripperState, GripperTarget,
+    MountedGripperLimits, MountedGripperState, MountedGripperTarget,
+};
 mod servo;
 use crate::{Error, Result, invalid};
 use can_transport::{CanBus, CanFrame};
@@ -21,7 +24,8 @@ use hex_motor::{
     },
 };
 pub use servo::{
-    AxisControl, CycleReport, Direction, GoalTolerance, Servo, feedback_model_positions,
+    AxisControl, CycleReport, Direction, GoalTolerance, MonitorReport, Servo,
+    feedback_model_positions,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -30,6 +34,36 @@ use std::{
 };
 
 const MAX_SHARED_AXES: usize = 8;
+
+#[derive(Clone, Copy)]
+struct DriveState {
+    mode: u8,
+    detail: u16,
+}
+
+impl DriveState {
+    fn idle(self) -> bool {
+        self.mode == 0 && self.detail == 0
+    }
+
+    fn clearable(self) -> bool {
+        matches!(self.mode, 0xA1..=0xA6 | 0xAF) || (self.mode == 0 && self.detail != 0)
+    }
+
+    fn require_idle(self, node: u8) -> Result<()> {
+        if self.idle() {
+            Ok(())
+        } else {
+            Err(node_error(
+                node,
+                format!(
+                    "configuration requires an idle drive, observed mode 0x{:02X}, error 0x{:04X}",
+                    self.mode, self.detail
+                ),
+            ))
+        }
+    }
+}
 
 /// A separate pair of COB-IDs lets an auxiliary drive keep its own command channels.
 #[derive(Debug, Clone, Copy)]
@@ -206,6 +240,14 @@ impl ArmBus {
         Ok(&self.arm_calibrations[index])
     }
 
+    /// Cached drive N·m per physical N·m, or None if the factory block is absent or invalid.
+    pub fn cached_torque_factor(&self, id: u8) -> Result<Option<f64>> {
+        Ok(self
+            .cached_factory_calibration(id)?
+            .valid()
+            .map(|c| c.torque.factor))
+    }
+
     /// Re-read an initialized arm node's complete calibration for subsequent servo use.
     pub async fn refresh_factory_calibration(&mut self, id: u8) -> Result<&MeowFactoryCalibration> {
         let index = self.calibration_index(id)?;
@@ -213,6 +255,15 @@ impl ArmBus {
         self.calibration_index(id)?;
         self.arm_calibrations[index] = calibration;
         Ok(&self.arm_calibrations[index])
+    }
+
+    /// Refresh the full factory block and return the same factor as `cached_torque_factor`.
+    pub async fn refresh_torque_factor(&mut self, id: u8) -> Result<Option<f64>> {
+        Ok(self
+            .refresh_factory_calibration(id)
+            .await?
+            .valid()
+            .map(|c| c.torque.factor))
     }
 
     fn calibration_index(&self, id: u8) -> Result<usize> {
@@ -303,12 +354,37 @@ impl ArmBus {
     /// motor driver's bounded parallel batch preserves per-node SDO ordering and
     /// checks both PDO maps and fresh Disabled feedback after NMT Operational.
     pub async fn initialize(&mut self) -> Result<()> {
+        self.initialize_inner(false).await
+    }
+
+    /// Initialize, allowing one recovery pass if all selected drives are idle or faulted.
+    /// Confirm cleared drives over SDO, then repeat the strict preflight before configuring PDOs.
+    pub async fn initialize_with_fault_recovery(&mut self) -> Result<()> {
+        self.initialize_inner(true).await
+    }
+
+    /// Clear confirmed faults on configured arm and tool nodes without configuring PDOs.
+    /// Checks the entire selection before writing. Returns the cleared IDs in bus configuration order.
+    /// Invalidates any prior initialization and cached arm calibrations, including on cancellation
+    /// or failure. Initialize again before enabling the arm.
+    pub async fn clear_faults(&mut self) -> Result<Vec<u8>> {
+        self.fences.clear();
+        self.arm_calibrations.clear();
+        let ids: Vec<_> = self.nodes().collect();
+        let faulted = self.preflight_nodes(&ids, true).await?;
+        self.clear_selected_faults(&faulted).await
+    }
+
+    async fn initialize_inner(&mut self, recover_faults: bool) -> Result<()> {
         // A failed or cancelled attempt must not authorize a hold using old confirmations.
         self.fences.clear();
         self.arm_calibrations.clear();
         let ids: Vec<_> = self.nodes().collect();
-        let checks = join_all(ids.iter().map(|&id| self.preflight(id))).await;
-        batch_result(ids.iter().copied().zip(checks))?;
+        let faulted = self.preflight_nodes(&ids, recover_faults).await?;
+        if !faulted.is_empty() {
+            self.clear_selected_faults(&faulted).await?;
+            self.preflight_nodes(&ids, false).await?;
+        }
 
         let arm = self.initialize_pdo_group(&self.config.arm_nodes, self.config.host_id);
         let tool = async {
@@ -430,7 +506,30 @@ impl ArmBus {
         Ok((state.session_epoch, state.nmt_revision))
     }
 
-    async fn preflight(&self, id: u8) -> Result<()> {
+    async fn preflight_nodes(&self, ids: &[u8], allow_faults: bool) -> Result<Vec<u8>> {
+        let checks = join_all(ids.iter().map(|&id| self.preflight(id))).await;
+        // Keep every node's diagnosis in the batch error if any failure precludes recovery.
+        let allow_faults = allow_faults
+            && checks.iter().all(|r| {
+                r.as_ref()
+                    .is_ok_and(|state| state.idle() || state.clearable())
+            });
+        let faulted = batch_result(ids.iter().copied().zip(checks).map(|(id, result)| {
+            (
+                id,
+                result.and_then(|state| {
+                    if allow_faults && state.clearable() {
+                        Ok(Some(id))
+                    } else {
+                        state.require_idle(id).map(|()| None)
+                    }
+                }),
+            )
+        }))?;
+        Ok(faulted.into_iter().flatten().collect())
+    }
+
+    async fn preflight(&self, id: u8) -> Result<DriveState> {
         // An SDO identity reply does not mark a node online in hex-motor.
         // Subscribe first so a first heartbeat cannot slip between the check and wait.
         let mut events = self.manager.subscribe_events();
@@ -459,21 +558,45 @@ impl ArmBus {
                         | MeowMotorLifecycle::NeedsReinit { .. }
                 )
         }) {
-            self.manager.identify(id).await?;
+            self.manager
+                .identify(id)
+                .await
+                .map_err(|e| node_error(id, format!("identify Meow Motor: {e}")))?;
         }
+        self.drive_state(id).await
+    }
+
+    async fn drive_state(&self, id: u8) -> Result<DriveState> {
         let bus = self.bus.as_ref();
         let timeout = Some(self.options.sdo_timeout);
-        let mode = sdo::upload_u8(bus, id, 0x4402, 0, timeout).await?;
-        let error = sdo::upload_u16(bus, id, 0x453F, 0, timeout).await?;
-        if mode != 0 || error != 0 {
-            return Err(node_error(
-                id,
-                format!(
-                    "configuration requires an idle drive, observed mode 0x{mode:02X}, error 0x{error:04X}"
-                ),
-            ));
-        }
-        Ok(())
+        let mode = sdo::upload_u8(bus, id, 0x4402, 0, timeout)
+            .await
+            .map_err(|e| node_error(id, format!("read motor mode: {e}")))?;
+        let detail = sdo::upload_u16(bus, id, 0x453F, 0, timeout)
+            .await
+            .map_err(|e| node_error(id, format!("read motor error: {e}")))?;
+        Ok(DriveState { mode, detail })
+    }
+
+    async fn clear_selected_faults(&self, ids: &[u8]) -> Result<Vec<u8>> {
+        let clears = join_all(ids.iter().map(|&id| async move {
+            // Recheck each target immediately before its write after the group preflight.
+            let state = self.drive_state(id).await?;
+            if !state.clearable() {
+                return state.require_idle(id).map(|()| None);
+            }
+            self.manager
+                .clear_error(id)
+                .await
+                .map_err(|e| node_error(id, format!("clear motor error: {e}")))?;
+            self.drive_state(id).await?.require_idle(id)?;
+            Ok(Some(id))
+        }))
+        .await;
+        Ok(batch_result(ids.iter().copied().zip(clears))?
+            .into_iter()
+            .flatten()
+            .collect())
     }
 
     fn checked_state(&self, slot: usize, id: u8) -> Result<MeowMotorLiveState> {
@@ -521,12 +644,34 @@ impl ArmBus {
         Ok(())
     }
 
+    /// Whether every configured arm and tool drive reports Disabled on fresh feedback
+    /// from the current initialized session.
+    pub fn all_disabled(&self) -> Result<bool> {
+        let mut disabled = true;
+        for (slot, id) in self.nodes().enumerate() {
+            disabled &= self.checked_state(slot, id)?.logic == Some(MeowMotorLogic::Disabled);
+        }
+        Ok(disabled)
+    }
+
+    /// Release all arm nodes, then the configured tool, retaining each failed node's error.
+    pub async fn disable_all(&mut self) -> Result<()> {
+        self.disable_drives(self.config.tool).await
+    }
+
     /// Explicit operator release of the arm only. Never called by tick, planning,
     /// error handling or Drop. Each node's individual outcome is preserved.
     pub async fn disable_arm(&mut self) -> Result<()> {
-        let nodes = &self.config.arm_nodes;
-        let results = join_all(nodes.iter().map(|&id| self.manager.disable(id))).await;
-        batch_result(nodes.iter().copied().zip(results)).map(drop)
+        self.disable_drives(None).await
+    }
+
+    async fn disable_drives(&self, tool: Option<ToolNode>) -> Result<()> {
+        let disable = |id| async move { (id, self.manager.disable(id).await) };
+        let mut results = join_all(self.config.arm_nodes.iter().copied().map(disable)).await;
+        if let Some(node) = tool {
+            results.push(disable(node.node_id).await);
+        }
+        batch_result(results).map(drop)
     }
 }
 

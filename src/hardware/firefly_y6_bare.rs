@@ -1,11 +1,8 @@
 //! Meow MIT deployment parameters for the upright Firefly Y6 with an empty flange.
 //! Joint coordinates and motor torque calibration belong to the installation.
 use super::{ArmBus, AxisControl, Direction, Servo};
+use crate::firefly_y6::{self, JOINTS};
 use crate::{ArmModel, AxisLimits, Description, Result, Vector3, invalid};
-
-const JOINTS: [&str; 6] = [
-    "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6",
-];
 const KP_NM_PER_RAD: [f64; 6] = [100., 100., 150., 110., 80., 80.];
 const KD_NM_S_PER_RAD: f64 = 15.;
 const GRAVITY_LIMIT_NM: [f64; 6] = [0.2, 5., 5., 1., 0.2, 0.1];
@@ -23,15 +20,7 @@ pub struct AxisCalibration {
 
 /// Bare-arm gravity and hardware motion limits for both offline and CAN planning.
 pub fn model(description: Description) -> Result<ArmModel> {
-    let mut model = ArmModel::new(description)?;
-    if !model.rotary()
-        || model.flange_name() != "link_6"
-        || !model.joints().iter().map(|j| j.name.as_str()).eq(JOINTS)
-    {
-        return Err(invalid(
-            "bare Firefly Y6 requires rotary joint_1 through joint_6 ending at link_6",
-        ));
-    }
+    let (mut model, _) = firefly_y6::model(description)?;
     model.set_gravity(Vector3::new(0., 0., -9.81))?;
     for joint in &mut model.tree.drivers {
         joint.velocity = joint.velocity.min(HARDWARE_VELOCITY_RAD_S);

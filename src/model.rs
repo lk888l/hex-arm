@@ -2,12 +2,45 @@ use crate::description::{Tree, valid_pose};
 use crate::serial::SerialDynamics;
 use crate::{Description, JointSpec, Result, invalid};
 use nalgebra::{DMatrix, Isometry3, Point3, Vector3};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GripperKind {
+/// Product and units used by the mounted gripper command interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GripperKind {
     Gp80,
     Gr80,
+}
+
+impl GripperKind {
+    /// GP80 commands use full width in metres. GR80 commands use the URDF input angle in radians.
+    pub fn opening_per_joint_unit(self) -> f64 {
+        match self {
+            Self::Gp80 => 2.0,
+            Self::Gr80 => 1.0,
+        }
+    }
+
+    fn endpoints(self, joint: &JointSpec) -> (f64, f64) {
+        // GR80's revised input joint opens in the negative direction. The
+        // original nonnegative joint and the prismatic GP80 open toward upper.
+        if self == Self::Gr80 && joint.upper <= 0.0 {
+            (joint.upper, joint.lower)
+        } else {
+            (joint.lower, joint.upper)
+        }
+    }
+}
+
+/// A recognized, validated gripper and its endpoints in independent URDF joint units.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct GripperSpec<'a> {
+    pub kind: GripperKind,
+    pub joint: &'a JointSpec,
+    pub closed: f64,
+    pub open: f64,
 }
 
 /// A separate URDF tree mounted to the arm flange. Its independent joints are
@@ -30,11 +63,15 @@ impl ToolModel {
         flange_to_root: Isometry3<f64>,
         positions: &[f64],
     ) -> Result<Self> {
+        Self::from_tree(Tree::build(description)?, flange_to_root, positions)
+    }
+
+    fn from_tree(tree: Tree, flange_to_root: Isometry3<f64>, positions: &[f64]) -> Result<Self> {
         if !valid_pose(&flange_to_root) {
             return Err(invalid("invalid tool mount"));
         }
         let mut tool = Self {
-            tree: Tree::build(description)?,
+            tree,
             mount: flange_to_root,
             tcp_offset: Isometry3::identity(),
             positions: Vec::new(),
@@ -53,24 +90,24 @@ impl ToolModel {
         flange_to_root: Isometry3<f64>,
         width_m: f64,
     ) -> Result<Self> {
-        Self::from_gripper_product(
-            directory,
+        Self::from_gripper_description(
+            Description::from_product_dir(directory)?,
             flange_to_root,
-            width_m / 2.0,
+            Some(width_m / GripperKind::Gp80.opening_per_joint_unit()),
             Some(GripperKind::Gp80),
         )
     }
 
-    /// Mount a GR80 with its single jaw angle in radians (zero is closed).
+    /// Mount a GR80 at the specified URDF input joint angle in radians.
     pub fn gr80(
         directory: impl AsRef<Path>,
         flange_to_root: Isometry3<f64>,
         angle_rad: f64,
     ) -> Result<Self> {
-        Self::from_gripper_product(
-            directory,
+        Self::from_gripper_description(
+            Description::from_product_dir(directory)?,
             flange_to_root,
-            angle_rad,
+            Some(angle_rad),
             Some(GripperKind::Gr80),
         )
     }
@@ -80,58 +117,42 @@ impl ToolModel {
         directory: impl AsRef<Path>,
         flange_to_root: Isometry3<f64>,
     ) -> Result<Self> {
-        Self::from_gripper_product(directory, flange_to_root, 0.0, None)
-    }
-
-    fn from_gripper_product(
-        directory: impl AsRef<Path>,
-        flange_to_root: Isometry3<f64>,
-        position: f64,
-        expected: Option<GripperKind>,
-    ) -> Result<Self> {
-        let tool = Self::new(
+        Self::closed_gripper_from_description(
             Description::from_product_dir(directory)?,
             flange_to_root,
-            &[position],
-        )?;
-        let kind = expected
-            .or_else(|| tool.gripper_kind())
-            .ok_or_else(|| invalid("expected a GP80 or GR80 product description"))?;
-        tool.gripper_joint(kind)?;
-        Ok(tool)
+        )
+    }
+
+    /// Mount a GP80 or GR80 at its closed endpoint, including from an in-memory URDF.
+    pub fn closed_gripper_from_description(
+        description: Description,
+        flange_to_root: Isometry3<f64>,
+    ) -> Result<Self> {
+        Self::from_gripper_description(description, flange_to_root, None, None)
+    }
+
+    fn from_gripper_description(
+        description: Description,
+        flange_to_root: Isometry3<f64>,
+        position: Option<f64>,
+        expected: Option<GripperKind>,
+    ) -> Result<Self> {
+        let tree = Tree::build(description)?;
+        let gripper = tree.gripper()?;
+        if expected.is_some_and(|kind| kind != gripper.kind) {
+            return Err(invalid("gripper product does not match the requested type"));
+        }
+        let q = position.unwrap_or(gripper.closed);
+        Self::from_tree(tree, flange_to_root, &[q])
+    }
+
+    /// Identify a GP80 or GR80 and inspect its stroke, including for imported URDFs.
+    pub fn gripper(&self) -> Result<GripperSpec<'_>> {
+        self.tree.gripper()
     }
 
     pub(crate) fn gripper_kind(&self) -> Option<GripperKind> {
-        match self.tree.name.as_str() {
-            "gp80" => Some(GripperKind::Gp80),
-            "gr80" => Some(GripperKind::Gr80),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn gripper_joint(&self, kind: GripperKind) -> Result<&JointSpec> {
-        let (name, linear) = match kind {
-            GripperKind::Gp80 => ("finger_joint1", true),
-            GripperKind::Gr80 => ("jaw_joint1", false),
-        };
-        if self.gripper_kind() == Some(kind)
-            && let [joint] = self.joints()
-            && joint.name == name
-            && joint.lower.is_finite()
-            && joint.upper.is_finite()
-            && self
-                .tree
-                .links
-                .iter()
-                .filter_map(|l| l.edge.as_ref())
-                .any(|e| !e.mimic && e.linear == linear && e.drive.index == 0)
-        {
-            return Ok(joint);
-        }
-        let joint_type = if linear { "prismatic" } else { "revolute" };
-        Err(invalid(format!(
-            "expected {kind:?} with one independent bounded {joint_type} {name}"
-        )))
+        self.tree.gripper_kind()
     }
 
     pub fn joints(&self) -> &[JointSpec] {
@@ -170,6 +191,48 @@ impl ToolModel {
 
     pub fn flange_to_tcp(&self) -> Isometry3<f64> {
         self.flange_to_tip * self.tcp_offset
+    }
+}
+
+impl Tree {
+    fn gripper_kind(&self) -> Option<GripperKind> {
+        match self.name.as_str() {
+            "gp80" => Some(GripperKind::Gp80),
+            "gr80" => Some(GripperKind::Gr80),
+            _ => None,
+        }
+    }
+
+    fn gripper(&self) -> Result<GripperSpec<'_>> {
+        let kind = self
+            .gripper_kind()
+            .ok_or_else(|| invalid("expected a GP80 or GR80 product description"))?;
+        let (name, linear) = match kind {
+            GripperKind::Gp80 => ("finger_joint1", true),
+            GripperKind::Gr80 => ("jaw_joint1", false),
+        };
+        if let [joint] = self.drivers.as_slice()
+            && joint.name == name
+            && joint.lower.is_finite()
+            && joint.upper.is_finite()
+            && self
+                .links
+                .iter()
+                .filter_map(|l| l.edge.as_ref())
+                .any(|e| !e.mimic && e.linear == linear && e.drive.index == 0)
+        {
+            let (closed, open) = kind.endpoints(joint);
+            return Ok(GripperSpec {
+                kind,
+                joint,
+                closed,
+                open,
+            });
+        }
+        let joint_type = if linear { "prismatic" } else { "revolute" };
+        Err(invalid(format!(
+            "expected {kind:?} with one independent bounded {joint_type} {name}"
+        )))
     }
 }
 

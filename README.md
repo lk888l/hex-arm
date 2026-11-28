@@ -10,7 +10,7 @@
 建模    机械臂 URDF → Description → ArmModel，可在法兰挂接独立的 ToolModel
 点到点  关节目标或 TCP 逆解 → Ruckig → 同步关节轨迹
 直线    TCP 直线与最短转动 → 连续种子逆解 → Ruckig 分段定时 → 路径与限位校验
-夹爪    张开、闭合、GP80 全宽或 GR80 单爪角 → 夹爪电机位置模式 → 位置、速度与力矩反馈
+夹爪    张开、闭合、GP80 全宽或 GR80 输入关节角 → 夹爪电机位置模式 → 位置、速度与力矩反馈
 反馈    电机反馈（TPDO）→ hex-motor → 输出轴转数 → 实测关节位置 → 重力前馈
 下发    轨迹参考位置和速度 + Kp/Kd + 重力前馈 + 起动时的静摩擦前馈 → 共享命令帧（压缩 MIT，RPDO）→ 各关节电机
 ```
@@ -94,7 +94,9 @@ joint_names: [joint_1, joint_2, joint_3, joint_4, joint_5, joint_6]
 
 GP80 的 URDF 将抓取中心放在自身根坐标系的 +Z 方向 0.13 m。产品清单将此值标为待实测。GP80 的独立坐标 `finger_joint1` 是单侧位移，全闭为零，范围为 0 至 0.03825 m，开口变化为其两倍。另一指和齿轮的姿态来自 URDF 的 `mimic` 关系。安装 GP80 后，机械臂的逆解依然输出六个关节。
 
-GR80 从独立产品目录 `products/gr80` 加载。`ToolModel::gr80(directory, flange_to_root, angle_rad)` 的角度对应 `jaw_joint1`，0 rad 全闭，0.6 rad 全开。另一爪 `jaw_joint2` 镜像运动，`gear_joint` 按 URDF 的随动倍率旋转，均由工具模型计算。机械臂按六轴求解夹爪 TCP。GR80 v0.0.1 是试验模型，TCP 沿夹爪根坐标系 +Z 偏移 0.13 m，质量、质心和惯量均为占位值。
+GR80 从独立产品目录 `products/gr80` 加载。`ToolModel::gr80(directory, flange_to_root, angle_rad)` 的角度对应独立输入关节 `jaw_joint1`。当前负行程描述中，0 rad 全闭，−0.266 rad 全开。旧版正行程描述中，0 rad 全闭，+0.6 rad 全开。模型按 URDF 的 `mimic` 关系计算两爪和齿轮的姿态。机械臂按六轴求解夹爪 TCP。GR80 v0.0.1 是试验模型，TCP 沿夹爪根坐标系 +Z 偏移 0.13 m，质量、质心和惯量均为占位值。
+
+通过 `tool.gripper()?` 可取得已校验的型号、独立关节及全闭和全开端点。端点使用 URDF 关节单位。显示 GP80 的全宽时，将独立关节值乘以 `spec.kind.opening_per_joint_unit()` 即得米。GR80 的命令和独立关节都使用弧度。
 
 ### 正运动学与重力补偿
 
@@ -143,6 +145,10 @@ fn main() -> hex_arm::Result<()> {
 
 批次部分失败时，`Error::Batch` 列出失败节点及原因。同一 `ArmBus` 重试时会重新预检所有节点。若部分关节已就绪，其余关节通过 `initialize_with_options` 按原槽位和整臂节点数恢复共享 PDO 映射。`inventory()` 查看识别结果，`node_status(id)` 查看单个设备的状态。初始化成功时记录每个节点的会话和 NMT 版本，后续伺服读取还会核对这些标识、在线状态及两类 TPDO 的新鲜度。
 
+需要显式清错时，`ArmBus::clear_faults()` 预检全部已配置节点，清除有可恢复故障的节点并回读确认，返回已清错的节点 ID。要在连接时允许一次清错，可调用 `initialize_with_fault_recovery()`。它仅在全组预检通过且存在可恢复故障时清错，再次预检成功后才配置 PDO。普通 `initialize()` 在发现故障时直接返回错误。
+
+初始化后可调用 `ArmBus::monitor(&mut model, &axes)` 读取关节位置、速度及已标定夹爪的反馈。该接口校验会话和反馈新鲜度，更新工具模型的姿态，监控过程无需使能驱动。离线规划可用 `BusConfig::axis_limits` 应用同一套总线限速，用 `AxisControl::validate_gains` 在切换控制模式前校验增益。
+
 机械臂的 CANopen 节点 ID 按下表分配，表中数值为十进制。
 
 | kind | node-id band |
@@ -188,11 +194,10 @@ CAN 伺服要求主臂采用转动关节，每个关节与一个电机输出轴�
 
 Kp 的输入单位为 N·m/rad，Kd 为 N·m·s/rad。`raw_nm_per_nm` 是实际力矩到驱动器原始力矩单位的比例，可通过 `ArmBus::factory_calibration` 读取设备提供的标定数据。通用 `ArmBus::enable_hold` 使用调用方传入的增益和标定。`enable_hold_limited` 还接受每轴实测工况适用的重力前馈上限（N·m），同时作用于首帧和后续保持与运动。带夹爪或工件时可用这个入口配置各轴限幅。
 
-初始化时，驱动按节点读取并缓存所有主臂电机的出厂标定。SDO 通信失败时，初始化返回失败节点和原因，可在通信恢复后重试。采用出厂力矩系数时，在应用的 `Cargo.toml` 中加入 `hex-motor = "0.3.3"` 以匹配标定结果。下例从当前会话的缓存获取系数，若标定不可用则返回原因。应用也可在使能前为指定轴传入手动系数。重新初始化会重读标定，也可在释放 `Servo` 后调用 `refresh_factory_calibration(node_id)` 更新指定轴的缓存。
+初始化时，驱动按节点读取并缓存所有主臂电机的出厂标定。SDO 通信失败时，初始化返回失败节点和原因，可在通信恢复后重试。`cached_torque_factor(node_id)` 读取当前会话缓存的系数，标定块缺失或无效时返回 `Ok(None)`。可通过 `cached_factory_calibration` 查看详细诊断，或在使能前为指定轴传入手动系数。重新初始化会重读标定，也可在释放 `Servo` 后调用 `refresh_torque_factor(node_id)` 重新读取指定轴。
 
 ```rust,no_run
 use hex_arm::{ArmModel, Error, Result, hardware::{ArmBus, AxisControl, Servo}};
-use hex_motor::meow_motor::MeowFactoryCalibration;
 
 async fn start_with_factory_calibration(
     bus: &mut ArmBus,
@@ -200,15 +205,10 @@ async fn start_with_factory_calibration(
     mut axes: Vec<AxisControl>,
 ) -> Result<Servo<'_>> {
     for axis in &mut axes {
-        axis.raw_nm_per_nm = match bus.cached_factory_calibration(axis.node_id)? {
-            MeowFactoryCalibration::Valid(calibration) => calibration.torque.factor,
-            MeowFactoryCalibration::Missing { reason, .. } => {
-                return Err(Error::Node {
-                    node: axis.node_id,
-                    reason: format!("出厂标定不可用（{reason}）"),
-                });
-            }
-        };
+        axis.raw_nm_per_nm = bus.cached_torque_factor(axis.node_id)?.ok_or_else(|| Error::Node {
+            node: axis.node_id,
+            reason: "出厂标定不可用".into(),
+        })?;
     }
     bus.enable_hold(model, axes).await
 }
@@ -218,7 +218,7 @@ async fn start_with_factory_calibration(
 
 主臂关节的编码器读数越过 URDF 上限或下限不超过 `0.003 rad`（约 0.172°）时，伺服取最近的限位作为初始保持目标，并用它计算重力补偿和运动起点。例如，下限为 `-1.57 rad` 时，实测 `-1.5729 rad` 可直接启动，并从 `-1.57 rad` 向内运动。`CycleReport::measured_q` 和到位判断使用实际读数。反馈越界超过容差或读数非有限时，伺服在发送本次控制目标前返回错误。运动目标和轨迹极值仍按 URDF 限位检查。
 
-`ToolNode` 的 `encoder` 字段可绑定一个工具关节，将独立工具电机的实测输出轴转数按 `q = offset + units_per_rev × encoder_rev` 换算。提供此标定后，伺服会在使能、规划和周期更新前刷新工具 TCP 与质心。默认使用建模时传入的工具姿态，也可用 `Servo::set_tool_positions` 提供多关节工具的测量值。两款夹爪都绑定 `joint_index: 0`。GP80 的比例为单指位移（m/rev），对外给出两指全宽。GR80 的比例为单爪角度（rad/rev），零偏为编码器读零时的单爪角度（rad）。方向、比例和零偏取自本机标定。两款夹爪的反馈超过产品行程及一个编码器计数的舍入余量时均返回错误。
+`ToolNode` 的 `encoder` 字段可绑定一个工具关节，将独立工具电机的实测输出轴转数按 `q = offset + units_per_rev × encoder_rev` 换算。提供此标定后，伺服会在使能、规划和周期更新前刷新工具 TCP 与质心。默认使用建模时传入的工具姿态，也可用 `Servo::set_tool_positions` 提供多关节工具的测量值。两款夹爪都绑定 `joint_index: 0`。GP80 的比例为单指位移（m/rev），对外给出两指全宽。GR80 的比例为独立输入关节角度（rad/rev），零偏为编码器读零时的输入角（rad）。方向、比例和零偏取自本机标定。GP80 允许一个编码器计数的舍入余量，GR80 的余量取一个计数和 0.005 rad 中的较大值。GR80 保留余量内的实测角度，并用限位内的投影值计算工具姿态。
 
 ### 目标更新与伺服周期
 
@@ -317,9 +317,9 @@ async fn approach_and_close(servo: &mut Servo<'_>, target: Isometry3<f64>,
 
 `GripperTarget::Width(0.030)` 指定 30 mm 全宽。闭合时遇到工件，实际开口可能大于零。`gripper_state()` 可读取实测宽度、速度和电机力矩，`wait_gripper` 等待指定宽度与速度容差，到期返回 `Error::GripperTimeout`。应用确认已抓住工件后调用 `set_payload` 写入工件质量与质心，继续按周期调用 `tick`。拆卸时在主臂保持且已放下工件后，先 `disable_gripper(cycle).await?`，再 `set_tool(None)?` 并断开工具，随后使用法兰 TCP。工具断电重连要重新初始化 CAN 会话。释放 `Servo` 后，也可通过 `ArmBus::disable_tool` 单独失能工具。
 
-### GR80 单爪角控制
+### GR80 输入关节角控制
 
-使能前按下面的例子挂接 GR80，再用已标定的工具节点执行开合。`Gr80Target::Open` 和 `Closed` 取 URDF 的上、下限，`Angle` 可指定中间角度。`Gr80Limits` 使用 rad/s、rad/s² 和电机转矩千分比。`gr80_state()` 返回实测角度、角速度、转矩千分比和模式。`wait_gr80` 以角度和角速度判断到位，超时返回 `Error::Gr80Timeout`。拆卸沿用 `disable_gripper`。
+使能前按下面的例子挂接 GR80，再用已标定的工具节点执行开合。`Gr80Target::Open` 和 `Closed` 由挂载模型解析，`Angle` 可指定独立输入关节的中间角度。`Gr80Limits` 使用 rad/s、rad/s² 和电机转矩千分比。`gr80_state()` 返回实测角度、角速度、转矩千分比和模式。`wait_gr80` 以角度和角速度判断到位，超时返回 `Error::Gr80Timeout`。拆卸沿用 `disable_gripper`。
 
 ```rust,no_run
 use std::{path::Path, time::Duration};
@@ -332,14 +332,18 @@ fn mount_gr80(arm: &mut ArmModel, products: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn set_jaw_angle(servo: &mut Servo<'_>, limits: Gr80Limits) -> Result<Gr80State> {
+async fn open_jaw(servo: &mut Servo<'_>, limits: Gr80Limits) -> Result<Gr80State> {
     let cycle = Duration::from_millis(4);
-    let target = servo.command_gr80(Gr80Target::Angle(0.3), limits, cycle).await?;
+    let target = servo.command_gr80(Gr80Target::Open, limits, cycle).await?;
     servo.wait_gr80(target, 0.005, 0.02, cycle, Duration::from_secs(3)).await
 }
 ```
 
-### Firefly Y6 裸臂参数
+若应用同时支持多款夹爪，可将选定型号与 `MountedGripperTarget::Open`、`Closed` 或 `Position(value)` 直接传给 `Servo::command_mounted_gripper`。显式位置、速度和加速度均以 GP80 的全宽（m）或 GR80 的输入角（rad）为基准。型号与挂载工具不匹配时，调用在写入前返回错误。要在主臂开始运动前检查组合动作，可用 `GripperSpec::validate_command` 离线校验同一个目标、运动参数和编码器标定，再用实测夹爪状态的 `command_mode()` 检查模式。
+
+### Firefly Y6 预设与裸臂参数
+
+`firefly_y6::from_urdf` 加载主臂并给出预览初始姿态 `home` 和折叠标定姿态 `folded`。后者考虑所选模型的 J3 原点旋转。执行收纳运动时使用 `firefly_y6::PARK_POSITION`，轨迹规划会检查精确目标是否在本模型的关节范围内。
 
 直立安装、法兰空载时，可通过 `hardware::firefly_y6_bare` 选用 ROS 2 替换臂的 Meow MIT 部署参数。基座系重力为 `[0, 0, -9.81]` m/s²，六轴均使用 URDF 模型计算的完整重力矩，再按各轴限幅。
 

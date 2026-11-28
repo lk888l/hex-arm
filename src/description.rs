@@ -7,7 +7,7 @@ use urdf_rs::{Joint, JointType, Robot};
 
 /// URDF model, base link and selected flange or tool-center link.
 pub struct Description {
-    robot: Robot,
+    pub(crate) robot: Robot,
     root: String,
     tip: String,
     order: Option<Vec<String>>,

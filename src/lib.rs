@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 mod description;
+pub mod firefly_y6;
 pub mod hardware;
 mod ik;
 mod linear;
@@ -10,7 +11,7 @@ mod trajectory;
 pub use description::{Description, JointSpec};
 pub use ik::{CartesianTarget, IkOptions};
 pub use linear::LinearOptions;
-pub use model::{ArmModel, ToolModel};
+pub use model::{ArmModel, GripperKind, GripperSpec, ToolModel};
 pub use nalgebra;
 pub use nalgebra::{Isometry3, Point3, Vector3};
 use thiserror::Error;
