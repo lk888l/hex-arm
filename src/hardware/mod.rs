@@ -5,12 +5,14 @@ mod friction;
 pub use friction::{FrictionOptions, HandGuidingSource};
 mod gripper;
 pub use gripper::{Gr80Limits, Gr80State, Gr80Target, GripperLimits, GripperState, GripperTarget};
+mod lifecycle;
 mod servo;
 use crate::{Error, Result, invalid};
 use can_transport::{CanBus, CanFrame};
 use futures::future::join_all;
 pub use hex_motor::cia402::PdoProfile;
 pub use hex_motor::meow_motor::{CompressedMitMapping, MeowMotorLiveState, MeowMotorLogic};
+pub use hex_motor::types::MotorIdentity;
 use hex_motor::{
     canopen::sdo,
     meow_motor::{
@@ -21,7 +23,8 @@ use hex_motor::{
     },
 };
 pub use servo::{
-    AxisControl, CycleReport, Direction, GoalTolerance, Servo, feedback_model_positions,
+    AxisControl, CycleReport, Direction, ExternalReference, GoalTolerance, JointFeedback, Servo,
+    feedback_model_positions,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -106,6 +109,9 @@ impl BusConfig {
             }
         }
         build_compressed_mit_setup_sdo_writes(&self.mapping).map_err(|e| invalid(e.to_string()))?;
+        if self.mapping.torque_min > 0. || self.mapping.torque_max < 0. {
+            return Err(invalid("compressed torque range must contain zero"));
+        }
         if self.mapping.kp_min != 0. || self.mapping.kd_min != 0. {
             return Err(invalid("PD gain ranges must begin at zero"));
         }
@@ -120,7 +126,12 @@ impl BusConfig {
 
 pub struct ArmBus {
     bus: Arc<dyn CanBus>,
-    manager: Arc<MeowMotorManager>,
+    manager: Option<Arc<MeowMotorManager>>,
+    owned_consumers: HashSet<u8>,
+    heartbeat: Option<tokio::task::JoinHandle<()>>,
+    commissioned: bool,
+    closing: bool,
+    identity_fence: Vec<MeowMotorInfo>,
     config: BusConfig,
     position_feedback_max_age: Duration,
     arm_max_torque_permille: BTreeMap<u8, u16>,
@@ -168,7 +179,8 @@ impl ArmBus {
         let options = MeowMotorManagerOptions {
             heartbeat_node_id: config.host_id,
             consumer_heartbeat_timeout: Duration::from_millis(250),
-            broadcast_heartbeat: config.manage_heartbeat,
+            // Owned by the arm session so an unconfirmed disable can stop the producer.
+            broadcast_heartbeat: false,
             auto_identify: false,
             ..Default::default()
         };
@@ -177,7 +189,12 @@ impl ArmBus {
             position_feedback_max_age(config.profile, options.initialized_stale_threshold);
         Ok(Self {
             bus,
-            manager: Arc::new(manager),
+            manager: Some(Arc::new(manager)),
+            owned_consumers: HashSet::new(),
+            heartbeat: None,
+            commissioned: false,
+            closing: false,
+            identity_fence: Vec::new(),
             config,
             position_feedback_max_age,
             arm_max_torque_permille,
@@ -188,15 +205,15 @@ impl ArmBus {
     }
 
     pub fn inventory(&self) -> Vec<MeowMotorInfo> {
-        self.manager.list()
+        self.manager.as_ref().map(|m| m.list()).unwrap_or_default()
     }
     pub fn node_status(&self, node: u8) -> Result<MeowMotorLiveState> {
-        Ok(self.manager.status(node)?)
+        Ok(self.manager()?.status(node)?)
     }
 
     /// Read the drive's current factory calibration over SDO without updating the arm cache.
     pub async fn factory_calibration(&self, id: u8) -> Result<MeowFactoryCalibration> {
-        Ok(self.manager.read_factory_calibration(id).await?)
+        Ok(self.manager()?.read_factory_calibration(id).await?)
     }
 
     /// The configured arm node's calibration from the last successful initialization.
@@ -209,7 +226,7 @@ impl ArmBus {
     /// Re-read an initialized arm node's complete calibration for subsequent servo use.
     pub async fn refresh_factory_calibration(&mut self, id: u8) -> Result<&MeowFactoryCalibration> {
         let index = self.calibration_index(id)?;
-        let calibration = self.manager.read_factory_calibration(id).await?;
+        let calibration = self.manager()?.read_factory_calibration(id).await?;
         self.calibration_index(id)?;
         self.arm_calibrations[index] = calibration;
         Ok(&self.arm_calibrations[index])
@@ -226,7 +243,7 @@ impl ArmBus {
             .fences
             .get(index)
             .ok_or_else(|| node_error(id, "arm calibration requires successful initialization"))?;
-        let state = self.manager.status(id)?;
+        let state = self.manager()?.status(id)?;
         if *fence != (state.session_epoch, state.nmt_revision)
             || !state.lifecycle.is_ready()
             || !state.connection.online
@@ -306,16 +323,52 @@ impl ArmBus {
         // A failed or cancelled attempt must not authorize a hold using old confirmations.
         self.fences.clear();
         self.arm_calibrations.clear();
+        if self.closing {
+            return Err(invalid("arm bus is shutting down"));
+        }
         let ids: Vec<_> = self.nodes().collect();
         let checks = join_all(ids.iter().map(|&id| self.preflight(id))).await;
         batch_result(ids.iter().copied().zip(checks))?;
 
-        let arm = self.initialize_pdo_group(&self.config.arm_nodes, self.config.host_id);
+        self.verify_identity_fence()?;
+        if self.identity_fence.is_empty() {
+            let inventory = self.inventory();
+            for &id in &self.config.arm_nodes {
+                self.identity_fence.push(
+                    inventory
+                        .iter()
+                        .find(|i| i.node_id == id && i.identity.is_some())
+                        .cloned()
+                        .ok_or_else(|| node_error(id, "missing confirmed arm identity"))?,
+                );
+            }
+        }
+        let reads = join_all(
+            self.identity_fence
+                .iter()
+                .map(|info| self.readback_identity(info)),
+        )
+        .await;
+        batch_result(
+            self.identity_fence
+                .iter()
+                .map(|info| info.node_id)
+                .zip(reads),
+        )?;
+        self.check_heartbeat_ownership(&ids).await?;
+        self.start_heartbeat()?;
+        self.commissioned = true;
+        let manager = self.manager()?;
+        let arm = self.initialize_pdo_group(manager, &self.config.arm_nodes, self.config.host_id);
         let tool = async {
             match &self.config.tool {
                 Some(tool) => {
-                    self.initialize_pdo_group(std::slice::from_ref(&tool.node_id), tool.pdo_host_id)
-                        .await
+                    self.initialize_pdo_group(
+                        manager,
+                        std::slice::from_ref(&tool.node_id),
+                        tool.pdo_host_id,
+                    )
+                    .await
                 }
                 None => Vec::new(),
             }
@@ -337,7 +390,7 @@ impl ArmBus {
             let writes = self
                 .arm_max_torque_permille
                 .iter()
-                .map(|(&id, &limit)| self.manager.set_max_torque(id, limit));
+                .map(|(&id, &limit)| manager.set_max_torque(id, limit));
             let results = join_all(writes).await;
             batch_result(self.arm_max_torque_permille.keys().copied().zip(results))?;
         }
@@ -345,7 +398,7 @@ impl ArmBus {
         let reads = join_all(
             arm_ids
                 .iter()
-                .map(|&id| self.manager.read_factory_calibration(id)),
+                .map(|&id| manager.read_factory_calibration(id)),
         )
         .await;
         let calibrations = batch_result(
@@ -370,6 +423,7 @@ impl ArmBus {
 
     async fn initialize_pdo_group(
         &self,
+        manager: &MeowMotorManager,
         nodes: &[u8],
         host_node_id: u8,
     ) -> Vec<(u8, hex_motor::Result<()>)> {
@@ -377,12 +431,7 @@ impl ArmBus {
             .iter()
             .copied()
             .enumerate()
-            .filter(|&(_, id)| {
-                !self
-                    .manager
-                    .status(id)
-                    .is_ok_and(|s| s.lifecycle.is_ready())
-            })
+            .filter(|&(_, id)| !manager.status(id).is_ok_and(|s| s.lifecycle.is_ready()))
             .collect();
         if pending.len() == nodes.len() {
             let group: Vec<_> = nodes
@@ -393,8 +442,7 @@ impl ArmBus {
                     configure_consumer_heartbeat: self.config.manage_heartbeat,
                 })
                 .collect();
-            return self
-                .manager
+            return manager
                 .initialize_many_with_shared_pdo(&group, self.config.profile, host_node_id)
                 .await;
         }
@@ -411,13 +459,13 @@ impl ArmBus {
                     compressed_mit_mapping: self.config.mapping,
                 }),
             };
-            (id, self.manager.initialize_with_options(id, options).await)
+            (id, manager.initialize_with_options(id, options).await)
         }))
         .await
     }
 
     fn disabled_session(&self, id: u8) -> Result<(u64, u64)> {
-        let state = self.manager.status(id)?;
+        let state = self.manager()?.status(id)?;
         if !state.lifecycle.is_ready()
             || state.logic != Some(MeowMotorLogic::Disabled)
             || !state.connection.online
@@ -430,14 +478,12 @@ impl ArmBus {
         Ok((state.session_epoch, state.nmt_revision))
     }
 
-    async fn preflight(&self, id: u8) -> Result<()> {
-        // An SDO identity reply does not mark a node online in hex-motor.
-        // Subscribe first so a first heartbeat cannot slip between the check and wait.
-        let mut events = self.manager.subscribe_events();
+    async fn identify_node(&self, id: u8) -> Result<()> {
+        let manager = self.manager()?;
+        let mut events = manager.subscribe_events();
         tokio::time::timeout(self.options.nmt_confirm_timeout, async {
             loop {
-                if self
-                    .manager
+                if manager
                     .status(id)
                     .is_ok_and(|s| s.connection.online && s.connection.last_heartbeat.is_some())
                 {
@@ -448,7 +494,7 @@ impl ArmBus {
         })
         .await
         .map_err(|_| node_error(id, "timed out waiting for the first heartbeat"))?;
-        let existing = self.manager.list().into_iter().find(|x| x.node_id == id);
+        let existing = manager.list().into_iter().find(|x| x.node_id == id);
         if !existing.as_ref().is_some_and(|x| {
             x.model.is_some()
                 && matches!(x.can_settings, MeowMotorCanSettingsStatus::Available(_))
@@ -459,8 +505,15 @@ impl ArmBus {
                         | MeowMotorLifecycle::NeedsReinit { .. }
                 )
         }) {
-            self.manager.identify(id).await?;
+            manager.identify(id).await?;
         }
+        Ok(())
+    }
+
+    async fn preflight(&self, id: u8) -> Result<()> {
+        // An SDO identity reply does not mark a node online in hex-motor.
+        // Subscribe first so a first heartbeat cannot slip between the check and wait.
+        self.identify_node(id).await?;
         let bus = self.bus.as_ref();
         let timeout = Some(self.options.sdo_timeout);
         let mode = sdo::upload_u8(bus, id, 0x4402, 0, timeout).await?;
@@ -477,7 +530,8 @@ impl ArmBus {
     }
 
     fn checked_state(&self, slot: usize, id: u8) -> Result<MeowMotorLiveState> {
-        let state = self.manager.status(id)?;
+        self.check_heartbeat()?;
+        let state = self.manager()?.status(id)?;
         if self.fences.get(slot) != Some(&(state.session_epoch, state.nmt_revision))
             || !state.lifecycle.is_ready()
             || !state.connection.online
@@ -517,16 +571,23 @@ impl ArmBus {
             .config
             .tool
             .ok_or_else(|| invalid("no tool node configured"))?;
-        self.manager.disable(tool.node_id).await?;
+        self.manager()?.disable(tool.node_id).await?;
         Ok(())
     }
 
     /// Explicit operator release of the arm only. Never called by tick, planning,
     /// error handling or Drop. Each node's individual outcome is preserved.
     pub async fn disable_arm(&mut self) -> Result<()> {
-        let nodes = &self.config.arm_nodes;
-        let results = join_all(nodes.iter().map(|&id| self.manager.disable(id))).await;
-        batch_result(nodes.iter().copied().zip(results)).map(drop)
+        self.disable_commissioned(&self.config.arm_nodes.clone())
+            .await
+    }
+}
+
+impl Drop for ArmBus {
+    fn drop(&mut self) {
+        if let Some(task) = self.heartbeat.take() {
+            task.abort();
+        }
     }
 }
 

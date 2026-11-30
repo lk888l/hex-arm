@@ -38,7 +38,40 @@ pub struct AxisControl {
     pub kd_nm_s_per_rad: f64,
 }
 
+/// Physical joint coordinates from one PDO snapshot, retaining missing measurements.
+#[derive(Debug, Clone, Copy)]
+pub struct JointFeedback {
+    pub position_rad: Option<f64>,
+    pub velocity_rad_s: Option<f64>,
+    pub effort_nm: Option<f64>,
+}
+
 impl AxisControl {
+    /// Convert a snapshot of this node using the raw drive peak (OD 0x4576).
+    pub fn feedback(
+        &self,
+        state: &super::MeowMotorLiveState,
+        peak_torque_nm: f64,
+    ) -> Result<JointFeedback> {
+        if !peak_torque_nm.is_finite()
+            || peak_torque_nm <= 0.
+            || !self.raw_nm_per_nm.is_finite()
+            || self.raw_nm_per_nm <= 0.
+            || !self.zero_offset_rad.is_finite()
+        {
+            return Err(node_error(self.node_id, "invalid feedback calibration"));
+        }
+        let m = &state.measurements;
+        let sign = self.direction.sign();
+        Ok(JointFeedback {
+            position_rad: m.position.map(|p| self.joint_position(p.to_revolutions())),
+            velocity_rad_s: m.velocity_rev_per_s.map(|v| sign * TAU * v),
+            effort_nm: m
+                .torque_permille
+                .map(|n| sign * peak_torque_nm * f64::from(n) / 1000. / self.raw_nm_per_nm),
+        })
+    }
+
     pub fn joint_position(&self, rev: f64) -> f64 {
         self.zero_offset_rad + self.direction.sign() * TAU * rev
     }
@@ -121,7 +154,68 @@ struct ArmFeedback {
     oldest_position_at: Instant,
 }
 
+/// One externally timed command, in model joint order and joint-side SI units.
+#[derive(Debug, Clone)]
+pub struct ExternalReference {
+    pub position_rad: Vec<f64>,
+    pub velocity_rad_s: Vec<f64>,
+    /// None selects the installation's gain for this and subsequent repeats of this sample.
+    pub kp_nm_per_rad: Option<Vec<f64>>,
+    pub kd_nm_s_per_rad: Option<Vec<f64>>,
+    /// None computes feedforward from the measured pose. Some replaces all automatic feedforward.
+    pub feedforward_nm: Option<Vec<f64>>,
+    /// Monotonic time in this process. Each tick checks the deadline before sending a frame.
+    pub valid_until: Instant,
+}
+
+impl ExternalReference {
+    fn validated(&self, joints: &[JointSpec]) -> Result<Self> {
+        self.check_deadline()?;
+        for (name, values) in [
+            ("reference position", Some(&self.position_rad)),
+            ("reference velocity", Some(&self.velocity_rad_s)),
+            ("reference Kp", self.kp_nm_per_rad.as_ref()),
+            ("reference Kd", self.kd_nm_s_per_rad.as_ref()),
+            ("reference feedforward", self.feedforward_nm.as_ref()),
+        ] {
+            if let Some(values) = values {
+                crate::values(name, values, joints.len())?;
+            }
+        }
+        let mut sample = self.clone();
+        for ((q, dq), joint) in sample
+            .position_rad
+            .iter_mut()
+            .zip(&mut sample.velocity_rad_s)
+            .zip(joints)
+        {
+            // A bound transmitted as an IEEE-754 f32 may round one fraction of
+            // an ulp outside the model. Canonicalize only that representational error.
+            let lower = joint.lower.min(f64::from(joint.lower as f32));
+            let upper = joint.upper.max(f64::from(joint.upper as f32));
+            let vmax = joint.velocity.max(f64::from(joint.velocity as f32));
+            if *q < lower || *q > upper || dq.abs() > vmax {
+                return Err(invalid(format!(
+                    "{} external sample exceeds its URDF position or velocity limits",
+                    joint.name
+                )));
+            }
+            *q = q.clamp(joint.lower, joint.upper);
+            *dq = dq.clamp(-joint.velocity, joint.velocity);
+        }
+        Ok(sample)
+    }
+
+    fn check_deadline(&self) -> Result<()> {
+        if Instant::now() >= self.valid_until {
+            return Err(invalid("external joint reference expired"));
+        }
+        Ok(())
+    }
+}
+
 enum Command {
+    External(ExternalReference),
     Hold(JointState),
     HandGuiding(HandGuidingSource),
     Follow {
@@ -133,6 +227,17 @@ enum Command {
 impl Command {
     fn sample(&self, measured: &[f64]) -> Result<(JointState, bool)> {
         match self {
+            Self::External(reference) => {
+                reference.check_deadline()?;
+                Ok((
+                    JointState {
+                        position: reference.position_rad.clone(),
+                        velocity: reference.velocity_rad_s.clone(),
+                        acceleration: vec![0.; reference.position_rad.len()],
+                    },
+                    false,
+                ))
+            }
             Self::Hold(s) => Ok((s.clone(), true)),
             Self::HandGuiding(_) => Ok((JointState::at_rest(measured), true)),
             Self::Follow {
@@ -152,7 +257,9 @@ pub struct Servo<'a> {
     model: ArmModel,
     axes: Vec<AxisControl>,
     gravity_scale: Vec<f64>,
+    gravity_caps_nm: Vec<f64>,
     raw_torque_bounds: Vec<(f64, f64)>,
+    feedback_margin_rad: Vec<f64>,
     friction_options: Vec<FrictionOptions>,
     friction_state: [AxisFriction; MAX_SHARED_AXES],
     external_torque: Option<(Instant, Vec<f64>)>,
@@ -219,14 +326,72 @@ impl ArmBus {
             .await
     }
 
+    /// Enable at the measured pose with the initial sample's gains and feedforward.
+    /// The first sample must describe a stationary hold. The feedback margins are
+    /// receive-side encoder tolerances; all subsequent commands respect the model limits.
+    pub async fn enable_external(
+        &mut self,
+        model: ArmModel,
+        axes: Vec<AxisControl>,
+        gravity_scale: &[f64],
+        feedforward_limit_nm: &[f64],
+        feedback_margin_rad: &[f64],
+        first: &ExternalReference,
+    ) -> Result<Servo<'_>> {
+        self.begin_control(
+            model,
+            axes,
+            Some(gravity_scale),
+            Some(feedforward_limit_nm),
+            false,
+            Some((first, feedback_margin_rad)),
+        )
+        .await
+    }
+
     pub(super) async fn begin_hold(
+        &mut self,
+        model: ArmModel,
+        axes: Vec<AxisControl>,
+        gravity_scale: Option<&[f64]>,
+        gravity_limit_nm: Option<&[f64]>,
+        bare_flange_only: bool,
+    ) -> Result<Servo<'_>> {
+        self.begin_control(
+            model,
+            axes,
+            gravity_scale,
+            gravity_limit_nm,
+            bare_flange_only,
+            None,
+        )
+        .await
+    }
+
+    async fn begin_control(
         &mut self,
         mut model: ArmModel,
         axes: Vec<AxisControl>,
         gravity_scale: Option<&[f64]>,
         gravity_limit_nm: Option<&[f64]>,
         bare_flange_only: bool,
+        external: Option<(&ExternalReference, &[f64])>,
     ) -> Result<Servo<'_>> {
+        if self.closing {
+            return Err(invalid("arm bus is shutting down"));
+        }
+        let feedback_margin_rad = if let Some((first, margins)) = external {
+            if first.velocity_rad_s.iter().any(|v| *v != 0.) {
+                return Err(invalid("enable requires a stationary hold"));
+            }
+            crate::values("feedback margins", margins, axes.len())?;
+            if margins.iter().any(|v| *v < 0.) {
+                return Err(invalid("negative feedback margin"));
+            }
+            margins.to_vec()
+        } else {
+            vec![FEEDBACK_LIMIT_TOLERANCE_RAD; axes.len()]
+        };
         if let Some(limits) = gravity_limit_nm
             && (limits.len() != axes.len() || limits.iter().any(|v| !v.is_finite() || *v < 0.0))
         {
@@ -261,10 +426,7 @@ impl ArmBus {
         let mut generation = Vec::with_capacity(axes.len());
         for (i, a) in axes.iter().enumerate() {
             let s = self.checked_state(i, a.node_id)?;
-            if !matches!(
-                s.logic,
-                Some(MeowMotorLogic::Disabled | MeowMotorLogic::Enabled(MeowMotorMode::Mit))
-            ) {
+            if !can_preload(s.logic, external.is_some()) {
                 return Err(node_error(
                     a.node_id,
                     format!("cannot enter MIT hold from {:?}", s.logic),
@@ -273,9 +435,25 @@ impl ArmBus {
             q.push(position(a, &s)?);
             generation.push(s.measurements.tpdo1_generation);
         }
-        let model_q = feedback_model_positions(model.joints(), &q)?;
+        let model_q = bounded_feedback(model.joints(), &q, &feedback_margin_rad)?;
         let hold = JointState::at_rest(&model_q);
-        let command = Command::Hold(hold.clone());
+        let command = if let Some((first, _)) = external {
+            let mut first = first.validated(model.joints())?;
+            for (i, target) in first.position_rad.iter_mut().enumerate() {
+                if (*target - model_q[i]).abs()
+                    > feedback_margin_rad[i].max(FEEDBACK_LIMIT_TOLERANCE_RAD)
+                {
+                    return Err(node_error(
+                        axes[i].node_id,
+                        "external preload differs from measured hold",
+                    ));
+                }
+                *target = model_q[i];
+            }
+            Command::External(first)
+        } else {
+            Command::Hold(hold.clone())
+        };
         let map = self.config.mapping;
         let raw_torque_bounds = axes
             .iter()
@@ -293,6 +471,7 @@ impl ArmBus {
             hardware: self,
             model,
             gravity_scale: vec![1.; axes.len()],
+            gravity_caps_nm: vec![f64::INFINITY; axes.len()],
             friction_options: vec![FrictionOptions::default(); axes.len()],
             friction_state: Default::default(),
             external_torque: None,
@@ -302,6 +481,7 @@ impl ArmBus {
             axes,
             raw_torque_bounds,
             bare_flange_only,
+            feedback_margin_rad,
             command,
             endpoint_sent_at: None,
         };
@@ -318,13 +498,13 @@ impl ArmBus {
         let mut before = Vec::with_capacity(servo.axes.len());
         for (i, a) in servo.axes.iter().enumerate() {
             let state = servo.hardware.checked_state(i, a.node_id)?;
-            if !matches!(
-                state.logic,
-                Some(MeowMotorLogic::Disabled | MeowMotorLogic::Enabled(MeowMotorMode::Mit))
-            ) {
+            if !can_preload(state.logic, external.is_some()) {
                 return Err(node_error(a.node_id, "drive mode changed before enable"));
             }
             before.push(state.measurements.tpdo2_generation);
+        }
+        if let Some((first, _)) = external {
+            first.check_deadline()?;
         }
         let modes = vec![MeowMotorMode::Mit.command_code(); servo.axes.len()];
         servo.hardware.send_host_pdo(1, &modes).await?;
@@ -346,6 +526,9 @@ impl ArmBus {
                     pending.push(a.node_id);
                 }
             }
+            if let Some((first, _)) = external {
+                first.check_deadline()?;
+            }
             if pending.is_empty() {
                 return Ok(servo);
             }
@@ -357,6 +540,11 @@ impl ArmBus {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
+}
+
+fn can_preload(logic: Option<MeowMotorLogic>, external: bool) -> bool {
+    logic == Some(MeowMotorLogic::Disabled)
+        || (!external && logic == Some(MeowMotorLogic::Enabled(MeowMotorMode::Mit)))
 }
 
 fn position(axis: &AxisControl, state: &super::MeowMotorLiveState) -> Result<f64> {
@@ -386,6 +574,18 @@ pub fn feedback_model_positions(joints: &[JointSpec], measured_q: &[f64]) -> Res
         .collect()
 }
 
+fn bounded_feedback(joints: &[JointSpec], q: &[f64], margins: &[f64]) -> Result<Vec<f64>> {
+    if joints.len() != q.len() || joints.len() != margins.len() {
+        return Err(invalid("joint feedback dimension mismatch"));
+    }
+    joints
+        .iter()
+        .zip(q)
+        .zip(margins)
+        .map(|((joint, &q), &margin)| feedback_model_position(joint, q, margin))
+        .collect()
+}
+
 pub(super) fn feedback_model_position(joint: &JointSpec, q: f64, tolerance: f64) -> Result<f64> {
     if !q.is_finite() || q < joint.lower - tolerance || q > joint.upper + tolerance {
         return Err(invalid(format!(
@@ -397,6 +597,29 @@ pub(super) fn feedback_model_position(joint: &JointSpec, q: f64, tolerance: f64)
 }
 
 impl Servo<'_> {
+    /// Freshness/session-checked diagnostics, including measured torque and each PDO timestamp.
+    pub fn checked_node_status(&self, id: u8) -> Result<super::MeowMotorLiveState> {
+        self.hardware.checked_node_status(id)
+    }
+    pub fn node_status(&self, id: u8) -> Result<super::MeowMotorLiveState> {
+        self.hardware.node_status(id)
+    }
+
+    /// Apply one external sample exactly once at the supplied position and velocity.
+    /// Repeated tick() calls reuse that sample until its deadline. An error sends no stale
+    /// reference. The caller services the control loop and owns the stop/disable response.
+    pub async fn track_reference(&mut self, reference: &ExternalReference) -> Result<CycleReport> {
+        let reference = reference.validated(self.model.joints())?;
+        let previous = std::mem::replace(&mut self.command, Command::External(reference));
+        let result = self.tick().await;
+        if result.is_err() {
+            self.command = previous;
+        } else {
+            self.endpoint_sent_at = None;
+        }
+        result
+    }
+
     pub fn model(&self) -> &ArmModel {
         &self.model
     }
@@ -484,6 +707,23 @@ impl Servo<'_> {
         for state in &mut self.friction_state {
             state.feedback_interrupted();
         }
+    }
+
+    /// Update the base-frame gravity and the physical caps on its contribution.
+    /// Explicit externally supplied total feedforward continues to use the session's
+    /// feedforward envelope, independently of these gravity-only limits.
+    pub fn set_reference_gravity(
+        &mut self,
+        gravity: crate::Vector3<f64>,
+        limits: &[f64],
+    ) -> Result<()> {
+        crate::values("gravity limits", limits, self.axes.len())?;
+        if limits.iter().any(|limit| *limit < 0.) {
+            return Err(invalid("negative gravity limit"));
+        }
+        self.model.set_gravity(gravity)?;
+        self.gravity_caps_nm.copy_from_slice(limits);
+        Ok(())
     }
 
     /// Replace all gravity feedforward multipliers for the next frame. A scale of
@@ -592,7 +832,11 @@ impl Servo<'_> {
         }
         self.hardware.update_tool(&mut self.model)?;
         let feedback = self.feedback()?;
-        let position = feedback_model_positions(self.model.joints(), &feedback.position)?;
+        let position = bounded_feedback(
+            self.model.joints(),
+            &feedback.position,
+            &self.feedback_margin_rad,
+        )?;
         let velocity = feedback
             .velocity
             .into_iter()
@@ -603,7 +847,12 @@ impl Servo<'_> {
                 })
             })
             .collect::<Result<_>>()?;
-        let acceleration = self.command.sample(&position)?.0.acceleration;
+        // Expiration forbids replay but must still permit a brake from fresh measurements.
+        let acceleration = if matches!(self.command, Command::External(_)) {
+            vec![0.; self.axes.len()]
+        } else {
+            self.command.sample(&position)?.0.acceleration
+        };
         Ok(JointState {
             position,
             velocity,
@@ -786,7 +1035,11 @@ impl Servo<'_> {
             self.external_torque
                 .take_if(|(sampled_at, _)| *sampled_at < received);
         }
-        let model_q = feedback_model_positions(self.model.joints(), &feedback.position)?;
+        let model_q = bounded_feedback(
+            self.model.joints(),
+            &feedback.position,
+            &self.feedback_margin_rad,
+        )?;
         let (desired, done) = self.command.sample(&model_q)?;
         let mut report = self.transmit(desired, feedback, &model_q, done).await?;
         self.last_feedback_at = Some(received);
@@ -864,10 +1117,18 @@ impl Servo<'_> {
         done: bool,
     ) -> Option<FrictionIntent> {
         match &self.command {
-            Command::Follow { braking: false, .. } if !done => Some(FrictionIntent::Trajectory {
-                reference_velocity_rad_s: desired.velocity[axis],
-                position_error_rad: desired.position[axis] - feedback.position[axis],
-            }),
+            Command::External(ExternalReference {
+                feedforward_nm: None,
+                ..
+            })
+            | Command::Follow { braking: false, .. }
+                if !done =>
+            {
+                Some(FrictionIntent::Trajectory {
+                    reference_velocity_rad_s: desired.velocity[axis],
+                    position_error_rad: desired.position[axis] - feedback.position[axis],
+                })
+            }
             Command::HandGuiding(HandGuidingSource::EncoderMotion) => {
                 Some(FrictionIntent::EncoderMotion)
             }
@@ -889,7 +1150,16 @@ impl Servo<'_> {
         model_q: &[f64],
         done: bool,
     ) -> Result<CycleReport> {
-        let gravity = self.model.gravity_effort(model_q)?;
+        let external = match &self.command {
+            Command::External(reference) => Some(reference),
+            _ => None,
+        };
+        let explicit_torque = external.and_then(|r| r.feedforward_nm.as_ref());
+        let gravity = if explicit_torque.is_some() {
+            vec![0.; self.axes.len()]
+        } else {
+            self.model.gravity_effort(model_q)?
+        };
         let map = self.hardware.config.mapping;
         let axis_count = self.axes.len();
         let mut targets = [CompressedMitTarget::ZERO; MAX_SHARED_AXES];
@@ -907,8 +1177,21 @@ impl Servo<'_> {
                 return Err(node_error(axis.node_id, "non-finite gravity effort"));
             }
             let (min, max) = self.raw_torque_bounds[i];
-            let gravity_raw = (torque * self.gravity_scale[i]).clamp(min, max);
-            let mut raw = gravity_raw;
+            let gravity_cap = self.gravity_caps_nm[i] * factor;
+            let gravity_raw =
+                (torque * self.gravity_scale[i]).clamp(min.max(-gravity_cap), max.min(gravity_cap));
+            let mut raw = if let Some(tau) = explicit_torque {
+                let raw = tau[i] * sign * factor;
+                if !(min..=max).contains(&raw) {
+                    return Err(node_error(
+                        axis.node_id,
+                        "external feedforward exceeds configured torque limit",
+                    ));
+                }
+                raw
+            } else {
+                gravity_raw
+            };
             if let (Some(cal), Some(intent)) = (
                 self.hardware.static_friction_for_axis(i),
                 self.friction_intent(i, &desired, &feedback, done),
@@ -948,8 +1231,17 @@ impl Servo<'_> {
             };
             // A moving initial state may exceed a new velocity limit. Keep
             // supplying gravity while the planned profile decelerates.
-            let velocity = (sign * desired.velocity[i] / TAU)
-                .clamp(map.velocity_min.into(), map.velocity_max.into());
+            let requested_velocity = sign * desired.velocity[i] / TAU;
+            if external.is_some() {
+                in_range(
+                    requested_velocity,
+                    map.velocity_min,
+                    map.velocity_max,
+                    "velocity (rev/s)",
+                )?;
+            }
+            let velocity =
+                requested_velocity.clamp(map.velocity_min.into(), map.velocity_max.into());
             targets[i] = CompressedMitTarget {
                 position: in_range(
                     sign * (desired.position[i] - axis.zero_offset_rad) / TAU,
@@ -959,13 +1251,21 @@ impl Servo<'_> {
                 )?,
                 velocity: velocity as f32,
                 kp: in_range(
-                    axis.kp_nm_per_rad * factor * TAU,
+                    external
+                        .and_then(|r| r.kp_nm_per_rad.as_ref())
+                        .map_or(axis.kp_nm_per_rad, |v| v[i])
+                        * factor
+                        * TAU,
                     map.kp_min,
                     map.kp_max,
                     "Kp (raw Nm/rev)",
                 )?,
                 kd: in_range(
-                    axis.kd_nm_s_per_rad * factor * TAU,
+                    external
+                        .and_then(|r| r.kd_nm_s_per_rad.as_ref())
+                        .map_or(axis.kd_nm_s_per_rad, |v| v[i])
+                        * factor
+                        * TAU,
                     map.kd_min,
                     map.kd_max,
                     "Kd (raw Nm s/rev)",
@@ -973,12 +1273,19 @@ impl Servo<'_> {
                 torque: raw as f32,
             };
             applied.push(gravity_raw * sign / factor);
-            friction_nm[i] = (raw - gravity_raw) * sign / factor;
+            friction_nm[i] = if explicit_torque.is_none() {
+                (raw - gravity_raw) * sign / factor
+            } else {
+                0.
+            };
             feedforward_nm[i] = raw * sign / factor;
             velocities.push(velocity * sign * TAU);
         }
         let mappings = [map; MAX_SHARED_AXES];
         let bytes = pack_shared_frame(&targets[..axis_count], &mappings[..axis_count]);
+        if let Some(reference) = external {
+            reference.check_deadline()?;
+        }
         self.hardware.send_host_pdo(0, &bytes).await?;
         self.friction_state = states;
         self.commanded_friction_nm = friction_nm;

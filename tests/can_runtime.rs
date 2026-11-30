@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use can_transport::{CanBus, CanCapabilities, CanFilter, CanFrame, CanIoError, CanRx};
 use hex_arm::{
     AxisLimits, CartesianTarget, IkOptions, Point3,
-    hardware::{ArmBus, AxisControl, BusConfig, Direction, PdoProfile},
+    hardware::{ArmBus, AxisControl, BusConfig, Direction, ExternalReference, PdoProfile},
 };
 use hex_motor::meow_motor::{
     CompressedMitTarget, FactoryDataError, MeowFactoryCalibration, PRODUCT_CODE_4342, VENDOR_ID,
@@ -257,7 +257,11 @@ impl CanBus for Bus {
                     let data = match (idx, sub) {
                         (0x1018, 1) => VENDOR_ID.to_le_bytes().to_vec(),
                         (0x1018, 2) => PRODUCT_CODE_4342.to_le_bytes().to_vec(),
-                        (0x1018, 3 | 4) => (id as u32).to_le_bytes().to_vec(),
+                        (0x1018, 3 | 4) => {
+                            p.od.get(&(id, idx, sub))
+                                .cloned()
+                                .unwrap_or_else(|| (id as u32).to_le_bytes().to_vec())
+                        }
                         (0x1008, 0) => b"test".to_vec(),
                         (0x2001, 0) => vec![4],
                         (0x2001, 1) => vec![id],
@@ -2057,6 +2061,235 @@ async fn gripper_confirms_drive_mode_when_the_displayed_pdo_lags() {
     assert_eq!(
         bus.plant.lock().unwrap().od[&(15, 0x4572, 0)],
         500u16.to_le_bytes()
+    );
+    source.abort();
+}
+
+#[tokio::test]
+async fn external_reference_preserves_routed_samples_deadlines_and_explicit_torque() {
+    use std::f64::consts::TAU;
+    use std::time::Instant;
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut cfg = config();
+    cfg.profile = PdoProfile::from_event_timer_ms(20).unwrap();
+    let map = cfg.mapping;
+    let mut arm = ArmBus::new(bus.clone(), cfg).unwrap();
+    assert_eq!(
+        arm.identify_arm()
+            .await
+            .unwrap()
+            .iter()
+            .map(|n| n.node_id)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    arm.initialize().await.unwrap();
+    let state = arm.checked_node_status(1).unwrap();
+    assert_eq!(
+        state.logic,
+        Some(hex_arm::hardware::MeowMotorLogic::Disabled)
+    );
+    let mut point = ExternalReference {
+        position_rad: vec![0.; 2],
+        velocity_rad_s: vec![0.; 2],
+        kp_nm_per_rad: Some(vec![2., 3.]),
+        kd_nm_s_per_rad: Some(vec![0.2, 0.1]),
+        feedforward_nm: Some(vec![0.4, 0.12]),
+        valid_until: Instant::now() + Duration::from_secs(1),
+    };
+    let mut servo = arm
+        .enable_external(
+            common::arm(),
+            axes(),
+            &[1.; 2],
+            &[3.; 2],
+            &[0.01; 2],
+            &point,
+        )
+        .await
+        .unwrap();
+    for (q, dq) in [(0.02, 0.1), (0.04, 0.), (0.02, -0.1), (0., 0.)] {
+        point.position_rad[0] = q;
+        point.velocity_rad_s[0] = dq;
+        let report = servo.track_reference(&point).await.unwrap();
+        assert_eq!(report.reference.position, point.position_rad);
+        assert_eq!(report.reference.velocity, point.velocity_rad_s);
+        assert_eq!(servo.commanded_feedforward_nm(), &[0.4, 0.12]);
+        assert_eq!(servo.commanded_friction_nm(), &[0.; 2]);
+        let expected = CompressedMitTarget {
+            position: (-q / TAU) as f32,
+            velocity: (-dq / TAU) as f32,
+            kp: (4. * TAU) as f32,
+            kd: (0.4 * TAU) as f32,
+            torque: -0.8,
+        }
+        .to_le_bytes(&map);
+        let plant = bus.plant.lock().unwrap();
+        let frame = plant
+            .tx
+            .iter()
+            .rev()
+            .find(|f| f.id().raw() == 0x18a)
+            .unwrap();
+        assert_eq!(&frame.data()[..8], &expected);
+    }
+    let mut snapshot = servo.checked_node_status(1).unwrap();
+    assert!(snapshot.connection.last_tpdo1.is_some() && snapshot.connection.last_tpdo2.is_some());
+    assert_eq!(snapshot.measurements.torque_permille, Some(0));
+    snapshot.measurements.torque_permille = Some(250);
+    let calibrated = axes()[0].feedback(&snapshot, 40.).unwrap();
+    assert_eq!(calibrated.effort_nm, Some(-5.));
+    assert_eq!(calibrated.position_rad, Some(0.));
+    let mut invalid = point.clone();
+    invalid.position_rad[0] = f64::NAN;
+    assert!(servo.track_reference(&invalid).await.is_err());
+    invalid = point.clone();
+    invalid.kp_nm_per_rad = Some(vec![-1., 0.]);
+    assert!(servo.track_reference(&invalid).await.is_err());
+    invalid = point.clone();
+    invalid.feedforward_nm = Some(vec![0., 4.]);
+    assert!(servo.track_reference(&invalid).await.is_err());
+    servo
+        .set_reference_gravity(hex_arm::Vector3::new(0., 0., -9.80665), &[0.; 2])
+        .unwrap();
+    let _ = servo.track_reference(&point).await.unwrap();
+    assert_eq!(servo.commanded_feedforward_nm(), &[0.4, 0.12]);
+    point.feedforward_nm = None;
+    point.valid_until = Instant::now() + Duration::from_millis(20);
+    let report = servo.track_reference(&point).await.unwrap();
+    assert_eq!(report.commanded_gravity_nm, vec![0.; 2]);
+    assert_eq!(
+        report.requested_gravity_nm,
+        common::arm().gravity_effort(&report.measured_q).unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(22)).await;
+    let before = bus.plant.lock().unwrap().tx.len();
+    assert!(
+        servo
+            .tick()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("expired")
+    );
+    assert!(servo.track_reference(&point).await.is_err());
+    bus.plant
+        .lock()
+        .unwrap()
+        .assert_only_heartbeats_since(before);
+    drop(servo);
+    arm.shutdown().await.unwrap();
+    arm.shutdown().await.unwrap();
+    source.abort();
+}
+
+#[tokio::test]
+async fn shutdown_confirms_all_drives_before_cleanup_and_retries_readback() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut arm = ArmBus::new(bus.clone(), config()).unwrap();
+    let expected = ((10u32 << 16) | 250).to_le_bytes().to_vec();
+    let entry = |id| (id, 0x1016, 1);
+    bus.plant
+        .lock()
+        .unwrap()
+        .od
+        .insert(entry(15), expected.clone());
+    arm.initialize().await.unwrap();
+    bus.plant.lock().unwrap().abort_write_once = Some((2, 0x4401, 0));
+    assert!(arm.shutdown().await.is_err());
+    {
+        let plant = bus.plant.lock().unwrap();
+        for id in NODES {
+            assert_eq!(plant.od[&entry(id)], expected);
+        }
+    }
+    let heartbeat_count = || {
+        bus.plant
+            .lock()
+            .unwrap()
+            .tx
+            .iter()
+            .filter(|f| f.id().raw() == 0x70a)
+            .count()
+    };
+    let stopped_count = heartbeat_count();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        heartbeat_count(),
+        stopped_count,
+        "unconfirmed disable must stop the owned producer"
+    );
+    bus.plant.lock().unwrap().ignore_write_once = Some(entry(2));
+    assert!(
+        arm.shutdown()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not confirmed")
+    );
+    assert!(arm.initialize().await.is_err());
+    arm.shutdown().await.unwrap();
+    let plant = bus.plant.lock().unwrap();
+    assert_eq!(plant.od[&entry(1)], [0; 4]);
+    assert_eq!(plant.od[&entry(2)], [0; 4]);
+    assert_eq!(plant.od[&entry(15)], expected);
+    source.abort();
+}
+
+#[tokio::test]
+async fn foreign_heartbeat_consumer_prevents_configuration_writes() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    bus.plant
+        .lock()
+        .unwrap()
+        .od
+        .insert((2, 0x1016, 1), ((12u32 << 16) | 250).to_le_bytes().into());
+    let mut arm = ArmBus::new(bus.clone(), config()).unwrap();
+    assert!(
+        arm.initialize()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("another host")
+    );
+    arm.shutdown().await.unwrap();
+    let plant = bus.plant.lock().unwrap();
+    assert!(plant.tx.iter().all(|frame| frame.id().raw() == 0x70a
+        || ((0x601..=0x67f).contains(&frame.id().raw()) && frame.data()[0] == 0x40)));
+    source.abort();
+}
+
+#[tokio::test]
+async fn refreshing_device_identity_reads_physical_serial_and_keeps_initialization_fence() {
+    let bus = Bus::new();
+    let source = tokio::spawn(bus.clone().feedback());
+    let mut arm = ArmBus::new(bus.clone(), config()).unwrap();
+    arm.identify_arm().await.unwrap();
+    arm.initialize().await.unwrap();
+    arm.identify_arm().await.unwrap();
+    assert!(arm.checked_node_status(2).is_ok());
+    bus.plant
+        .lock()
+        .unwrap()
+        .od
+        .insert((2, 0x1018, 4), 55u32.to_le_bytes().into());
+    assert!(
+        arm.identify_arm()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("physical motor identity")
+    );
+    assert!(arm.checked_node_status(2).is_err());
+    assert!(
+        arm.initialize()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("physical motor identity")
     );
     source.abort();
 }

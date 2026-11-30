@@ -331,9 +331,22 @@ impl ArmModel {
     /// Static inverse dynamics at measured coordinates. Returns the effort the
     /// actuator must apply to balance gravity (N·m for revolute joints, N for linear).
     pub fn gravity_effort(&self, measured_q: &[f64]) -> Result<Vec<f64>> {
+        self.gravity_effort_with(measured_q, self.gravity)
+    }
+
+    /// Static inverse dynamics for a supplied base-frame gravity vector, without
+    /// changing the model shared by planning and feedback tasks.
+    pub fn gravity_effort_with(
+        &self,
+        measured_q: &[f64],
+        gravity: Vector3<f64>,
+    ) -> Result<Vec<f64>> {
+        if !gravity.iter().all(|x| x.is_finite()) {
+            return Err(invalid("non-finite gravity vector"));
+        }
         let (load_mass, load_moment) = self.flange_load();
         if let Some(serial) = &self.serial {
-            return serial.gravity_effort(measured_q, self.gravity, load_mass, load_moment);
+            return serial.gravity_effort(measured_q, gravity, load_mass, load_moment);
         }
         let frames = self.tree.frames(measured_q, false)?;
         let mut loads: Vec<_> = self
@@ -355,9 +368,9 @@ impl ArmModel {
             if let Some(e) = &link.edge {
                 let axis = frame.rotation * e.axis.as_ref();
                 let wrench = if e.linear {
-                    -self.gravity * mass
+                    -gravity * mass
                 } else {
-                    (moment - mass * frame.translation.vector).cross(&-self.gravity)
+                    (moment - mass * frame.translation.vector).cross(&-gravity)
                 };
                 effort[e.drive.index] = axis.dot(&wrench);
             }

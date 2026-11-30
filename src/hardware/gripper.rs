@@ -289,7 +289,7 @@ impl Servo<'_> {
             return Err(invalid("servo period must be positive"));
         }
         self.tick().await?;
-        let manager = self.hardware.manager.clone();
+        let manager = self.hardware.manager()?.clone();
         let bus = self.hardware.bus.clone();
         let timeout = Some(self.hardware.options.sdo_timeout);
         let fence = self.hardware.fences[self.hardware.config.arm_nodes.len()];
@@ -452,7 +452,7 @@ impl Servo<'_> {
             .and_then(ToolModel::gripper_kind)
             .ok_or_else(|| invalid("no supported gripper mounted"))?;
         let (id, _, _) = self.gripper_drive(kind)?;
-        let manager = self.hardware.manager.clone();
+        let manager = self.hardware.manager()?.clone();
         self.service_while(arm_period, async move {
             manager.disable(id).await?;
             Ok(())

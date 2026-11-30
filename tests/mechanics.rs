@@ -313,3 +313,19 @@ fn controlled_stop_finishes_at_rest_inside_joint_limits() {
     start.position[0] = arm.joints()[0].upper - 0.001;
     assert!(arm.plan_stop(&start, &limits).is_err());
 }
+
+#[test]
+fn override_gravity_for_one_measurement_retains_the_model_default() {
+    let mut arm = common::arm();
+    let q = [0.4, 0.3];
+    let initial = arm.gravity_effort(&q).unwrap();
+    let tilt = hex_arm::Vector3::new(1.5, -3., -8.);
+    let tilted = arm.gravity_effort_with(&q, tilt).unwrap();
+    assert_eq!(arm.gravity_effort(&q).unwrap(), initial);
+    arm.set_gravity(tilt).unwrap();
+    assert_eq!(arm.gravity_effort(&q).unwrap(), tilted);
+    assert!(
+        arm.gravity_effort_with(&q, hex_arm::Vector3::new(f64::NAN, 0., 0.))
+            .is_err()
+    );
+}
