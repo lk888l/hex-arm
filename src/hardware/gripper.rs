@@ -116,7 +116,7 @@ impl ToolEncoder {
         let count = self.units_per_rev.abs() / (1_u32 << SignedQ8_24::FRACTIONAL_BITS) as f64;
         let tolerance = match kind {
             GripperKind::Gp80 => count,
-            GripperKind::Gr80 => 0.005_f64.max(count),
+            GripperKind::Gr80 => 0.007_f64.max(count),
         };
         let model =
             super::servo::feedback_model_position(joint, q, tolerance).map_err(|e| match kind {
